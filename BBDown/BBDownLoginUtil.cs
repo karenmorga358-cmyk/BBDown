@@ -1,5 +1,6 @@
 ﻿using QRCoder;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
 using static BBDown.BBDownUtil;
@@ -13,10 +14,10 @@ namespace BBDown;
 
 internal static class BBDownLoginUtil
 {
-    public static async Task<string> GetLoginStatusAsync(string qrcodeKey)
+    public static async Task<(string Body, IReadOnlyList<string> SetCookies)> GetLoginStatusAsync(string qrcodeKey)
     {
         string queryUrl = $"https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key={qrcodeKey}&source=main-fe-header";
-        return await HTTPUtil.GetWebSourceAsync(queryUrl);
+        return await HTTPUtil.GetWebSourceWithSetCookiesAsync(queryUrl);
     }
 
     public static async Task LoginWEB()
@@ -42,8 +43,10 @@ internal static class BBDownLoginUtil
             while (true)
             {
                 await Task.Delay(1000);
-                string w = await GetLoginStatusAsync(qrcodeKey);
-                int code = JsonDocument.Parse(w).RootElement.GetProperty("data").GetProperty("code").GetInt32();
+                var (w, setCookies) = await GetLoginStatusAsync(qrcodeKey);
+                using var loginDoc = JsonDocument.Parse(w);
+                var loginData = loginDoc.RootElement.GetProperty("data");
+                int code = loginData.GetProperty("code").GetInt32();
                 if (code == 86038)
                 {
                     LogColor("二维码已过期, 请重新执行登录指令.");
@@ -63,10 +66,22 @@ internal static class BBDownLoginUtil
                 }
                 else
                 {
-                    string cc = JsonDocument.Parse(w).RootElement.GetProperty("data").GetProperty("url").ToString();
-                    Log("登录成功: SESSDATA=" + GetQueryString("SESSDATA", cc));
-                    //导出cookie, 转义英文逗号 否则部分场景会出问题
-                    await File.WriteAllTextAsync(Path.Combine(Program.APP_DIR, "BBDown.data"), cc[(cc.IndexOf('?') + 1)..].Replace("&", ";").Replace(",", "%2C"));
+                    string successUrl = loginData.GetProperty("url").GetString() ?? "";
+                    // 当前 poll 成功时，SESSDATA 等登录态在 Set-Cookie 里，url 只剩 ticket。
+                    // 旧接口仍可能把 cookie 放在 url 查询串中；若两边都没有，再访问 ticket 地址换票。
+                    string? cookie = LoginCookieUtil.BuildWebLoginCookie(successUrl, setCookies);
+                    if (cookie == null && LoginCookieUtil.NeedsTicketExchange(successUrl, setCookies))
+                    {
+                        var exchanged = await HTTPUtil.CollectSetCookiesFollowingRedirectsAsync(successUrl);
+                        cookie = LoginCookieUtil.BuildWebLoginCookie(successUrl, setCookies, exchanged);
+                    }
+                    if (string.IsNullOrEmpty(cookie))
+                    {
+                        LogError("登录失败: 未获取到 SESSDATA");
+                        break;
+                    }
+                    Log("登录成功: SESSDATA=" + LoginCookieUtil.GetCookieValue(cookie, "SESSDATA"));
+                    await File.WriteAllTextAsync(Path.Combine(Program.APP_DIR, "BBDown.data"), cookie);
                     File.Delete("qrcode.png");
                     break;
                 }
