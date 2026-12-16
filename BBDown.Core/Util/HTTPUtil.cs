@@ -55,6 +55,75 @@ public static class HTTPUtil
         return htmlCode;
     }
 
+    // 登录轮询必须自己读 Set-Cookie。共享的 AppHttpClient 默认 UseCookies=true，
+    // 会把 Set-Cookie 吃进 CookieContainer，调用方只能看到正文。
+    private static readonly HttpClient NoCookieHttpClient = new(new HttpClientHandler
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        AutomaticDecompression = DecompressionMethods.All,
+        ServerCertificateCustomValidationCallback = (sender, cert, chain, sslPolicyErrors) => true
+    })
+    {
+        Timeout = TimeSpan.FromMinutes(2)
+    };
+
+    public static async Task<(string Body, IReadOnlyList<string> SetCookies)> GetWebSourceWithSetCookiesAsync(string url)
+    {
+        using var webRequest = new HttpRequestMessage(HttpMethod.Get, url);
+        webRequest.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+        webRequest.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate");
+        webRequest.Headers.CacheControl = CacheControlHeaderValue.Parse("no-cache");
+        webRequest.Headers.Connection.Clear();
+
+        LogDebug("获取网页内容(含Set-Cookie): Url: {0}, Headers: {1}", url, webRequest.Headers);
+        using var webResponse = (await NoCookieHttpClient.SendAsync(webRequest, HttpCompletionOption.ResponseHeadersRead)).EnsureSuccessStatusCode();
+        var setCookies = ReadSetCookieHeaders(webResponse);
+        string htmlCode = await webResponse.Content.ReadAsStringAsync();
+        LogDebug("Response: {0}", htmlCode);
+        return (htmlCode, setCookies);
+    }
+
+    /// <summary>
+    /// 跟随重定向并收集每一跳的 Set-Cookie。用于 ticket/crossDomain 换票。
+    /// </summary>
+    public static async Task<IReadOnlyList<string>> CollectSetCookiesFollowingRedirectsAsync(string url, int maxRedirects = 8)
+    {
+        var all = new List<string>();
+        var current = url;
+        for (var hop = 0; hop <= maxRedirects; hop++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, current);
+            request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+            request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate");
+            request.Headers.TryAddWithoutValidation("Referer", "https://www.bilibili.com/");
+            using var response = await NoCookieHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            all.AddRange(ReadSetCookieHeaders(response));
+
+            var status = (int)response.StatusCode;
+            if (status is < 300 or >= 400 || response.Headers.Location is null)
+                break;
+
+            var location = response.Headers.Location;
+            current = location.IsAbsoluteUri
+                ? location.AbsoluteUri
+                : new Uri(new Uri(current), location).AbsoluteUri;
+        }
+
+        return all;
+    }
+
+    private static List<string> ReadSetCookieHeaders(HttpResponseMessage response)
+    {
+        var list = new List<string>();
+        if (response.Headers.NonValidated.TryGetValues("Set-Cookie", out var values))
+        {
+            foreach (var value in values)
+                list.Add(value.ToString());
+        }
+        return list;
+    }
+
     // 重写重定向处理, 自动跟随多次重定向
     public static async Task<string> GetWebLocationAsync(string url)
     {
